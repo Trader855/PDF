@@ -234,6 +234,75 @@ class FontEditSafetyTests(unittest.TestCase):
         self.assertEqual(inspected["spans"][0]["source"], "ocr")
         self.assertEqual(inspected["spans"][0]["font"], "")
 
+    def outlined_fixture(self, *, extra_graphic=False):
+        source = self.root / "outlined.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page(width=240, height=160)
+            doc.set_metadata({"producer": "Skia/PDF synthetic regression"})
+            char_proc = doc.get_new_xref()
+            doc.update_object(char_proc, "<< >>")
+            doc.update_stream(char_proc, b"600 0 d0")
+            font = doc.get_new_xref()
+            doc.update_object(font, f"""
+                << /Type /Font /Subtype /Type3 /FontMatrix [.001 0 0 .001 0 0]
+                   /FontBBox [0 -200 600 800] /FirstChar 65 /LastChar 66 /Widths [600 600]
+                   /Encoding << /Type /Encoding /Differences [65 /A /B] >>
+                   /CharProcs << /A {char_proc} 0 R /B {char_proc} 0 R >> >>
+            """)
+            doc.xref_set_key(page.xref, "Resources", f"<< /Font << /FT {font} 0 R >> >>")
+            contents = doc.get_new_xref()
+            doc.update_object(contents, "<< >>")
+            extra = b"1 0 0 rg 45 83 2 3 re f\n" if extra_graphic else b""
+            doc.update_stream(contents, b"1 g 0 0 240 160 re f\n" + extra +
+                b"0 0 1 rg 40 80 9 13 re f\n"
+                b"BT /FT 18 Tf 3 Tr 1 0 0 1 40 80 Tm (A) Tj ET\n"
+                b"51 81 9 12 re f\n"
+                b"BT /FT 18 Tf 3 Tr 1 0 0 1 50.8 80 Tm (B) Tj ET\n")
+            page.set_contents(contents)
+            page.insert_text((86, 80), "VICINO", fontsize=11)
+            page.insert_text((40, 105), "SOLO RICERCA", fontsize=11, render_mode=3)
+            doc.save(source)
+        return source
+
+    def test_outline_replaces_the_painted_shapes_and_searchable_word(self):
+        source = self.outlined_fixture()
+        before = source.read_bytes()
+        spans = main.inspect_text(main.InspectRequest(file_path=str(source)))["spans"]
+        self.assertEqual([(span["text"], span["source"]) for span in spans],
+                         [("VICINO", "native"), ("AB", "outline")])
+        target = spans[-1]
+        request = main.EditTextRequest(file_path=str(source), output_path=str(self.root / "edited.pdf"),
+            bbox=target["bbox"], origin=target["origin"], size=target["size"], original_text=target["text"],
+            source="outline", font="Liberation Serif", new_text="CC")
+        with self.assertRaises(HTTPException) as error:
+            main.edit_text(request)
+        self.assertEqual(error.exception.status_code, 422)
+        self.assertFalse(Path(request.output_path).exists())
+
+        result = main.edit_text(request.model_copy(update={"confirm_font_substitution": True}))
+        self.assertEqual(result["edit_mode"], "outline")
+        self.assertEqual(source.read_bytes(), before)
+        with fitz.open(result["output_path"]) as doc:
+            page = doc[0]
+            self.assertEqual(set(page.get_text().splitlines()), {"CC", "VICINO", "SOLO RICERCA"})
+            self.assertEqual([drawing["rect"] for drawing in page.get_drawings()], [page.rect])
+            replacement = next(span for span in main.native_text_spans(page) if span["text"] == "CC")
+            self.assertEqual(replacement["color"], 0x0000FF)
+
+    def test_outline_edit_rejects_an_unrelated_graphic_in_the_word(self):
+        source = self.outlined_fixture(extra_graphic=True)
+        before = source.read_bytes()
+        spans = main.inspect_text(main.InspectRequest(file_path=str(source)))["spans"]
+        target = next(span for span in spans if span["source"] == "outline")
+        request = main.EditTextRequest(file_path=str(source), output_path=str(self.root / "edited.pdf"),
+            bbox=target["bbox"], origin=target["origin"], size=target["size"], original_text=target["text"],
+            source="outline", font="Liberation Serif", new_text="CC", confirm_font_substitution=True)
+        with self.assertRaises(HTTPException) as error:
+            main.edit_text(request)
+        self.assertIn("elementi grafici", error.exception.detail)
+        self.assertFalse(Path(request.output_path).exists())
+        self.assertEqual(source.read_bytes(), before)
+
     def test_stale_native_single_and_batch_requests_cannot_overprint_hidden_ocr(self):
         source, span, _ = self.scan_fixture()
         before = source.read_bytes()

@@ -18,6 +18,7 @@ const root = path.resolve(__dirname, '..');
   const containingText = path.join(documents, 'containing-text.pdf');
   const caseText = path.join(documents, 'case-text.pdf');
   const cidWord = path.join(documents, 'cid-word.pdf');
+  const outlinedWord = path.join(documents, 'outlined.pdf');
   execFileSync(virtualEnvironmentPython(root), ['-c',
     'import fitz,sys; from pathlib import Path; p=Path(sys.argv[1]); d=fitz.open(); [(d.new_page().insert_text((72,72),"DATA 05/08/2026 PAGINA %d"%i)) for i in range(1,26)]; d.save(p/"relazione finale.pdf"); d.save(p/"allegato protetto.pdf",encryption=fitz.PDF_ENCRYPT_AES_256,owner_pw="owner",user_pw="test-password"); d.close(); d=fitz.open(); s=d.new_page(width=595,height=400); s.insert_text((72,140),"SCANSIONE 05/08/2026",fontsize=32); png=s.get_pixmap(matrix=fitz.Matrix(2,2),alpha=False).tobytes("png"); d.close(); d=fitz.open(); s=d.new_page(width=595,height=400); s.insert_image(s.rect,stream=png); d.save(p/"scansione sintetica.pdf"); d.close()', documents]);
   execFileSync(virtualEnvironmentPython(root), ['-c',
@@ -26,6 +27,8 @@ const root = path.resolve(__dirname, '..');
     'import fitz,sys; from pathlib import Path; root=Path(sys.argv[1]);\nfor name,text in [("containing-text.pdf","Rossi"),("case-text.pdf","abc")]:\n d=fitz.open();\n for _ in range(2):\n  p=d.new_page(width=400,height=250); p.insert_text((40,100),text,fontname="helv",fontsize=18)\n d.save(root/name); d.close()', documents]);
   execFileSync(virtualEnvironmentPython(root), ['-c',
     'import sys; from pathlib import Path; sys.path.insert(0,"tests"); from test_native_word_fidelity import NativeWordFidelityTests; t=NativeWordFidelityTests(); t.root=Path(sys.argv[1]); t.fixture(cid=True).rename(t.root/"cid-word.pdf")', documents], { cwd: root });
+  execFileSync(virtualEnvironmentPython(root), ['-c',
+    'import sys; from pathlib import Path; sys.path.insert(0,"tests"); from test_font_edit_safety import FontEditSafetyTests; t=FontEditSafetyTests(); t.root=Path(sys.argv[1]); t.outlined_fixture()', documents], { cwd: root });
   const errors = [];
   console.log('QA: launch isolated Electron');
   const application = await _electron.launch({ executablePath: require('electron'),
@@ -285,6 +288,25 @@ const root = path.resolve(__dirname, '..');
     assert.match(await page.locator('#selected-text').inputValue(), /Milano/);
     assert.equal(await page.locator('#selected-font').inputValue(), originalFace);
     console.log('QA: CID word keeps its original font, both neighboring rows and remains selectable.');
+    await page.locator('#pdf-file-input').setInputFiles(outlinedWord);
+    await page.waitForFunction(() => document.querySelector('#status').textContent.includes('PDF caricato'));
+    await page.locator('#edit-mode').click();
+    const outline = page.locator('.text-box[title="AB"]');
+    await outline.waitFor();
+    await page.locator('#pdf-render').click({ position: { x: 30, y: 50 } });
+    assert.equal(await page.locator('.inline-text-editor:not(.is-existing)').count(), 1);
+    await outline.click();
+    assert.equal(await page.locator('#selected-text').inputValue(), 'AB');
+    assert.equal(await page.locator('.inline-text-editor:not(.is-existing)').count(), 0);
+    assert.equal(await page.locator('#apply-edit').isDisabled(), true);
+    await page.locator('#selected-text').fill('CC');
+    await page.locator('#selected-font').click();
+    await page.getByRole('option', { name: 'Liberation Serif', exact: true }).click();
+    await page.locator('#apply-edit').click();
+    await page.locator('.text-box[title="CC"]').waitFor();
+    await page.locator('.text-box[title="VICINO"]').waitFor();
+    assert.equal(await outline.count(), 0);
+    console.log('QA: outlined word is selectable after an empty draft and replaces the visible and searchable text.');
     assert.deepEqual(errors, []);
     console.log('Electron UI QA OK: open, edit, font preview, page 25, bounded thumbnails, password-protected insertion, IPC boundary.');
   } catch (error) {

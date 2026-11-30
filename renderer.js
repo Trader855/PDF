@@ -162,6 +162,7 @@ const state = {
   selectedObjectId: null,
   addedTextObjects: [],
   currentSpans: [],
+  textOverlayReady: false,
   renderTask: null,
   renderVersion: 0,
   thumbnailVersion: 0,
@@ -580,7 +581,8 @@ function closeFontPicker() {
 
 async function previewSelectedFont() {
   const requestedName = ui.selectedFont.value.trim();
-  if (state.selectedSpan?.source === "ocr") {
+  const source = state.selectedSpan?.source;
+  if (source === "ocr" || source === "outline") {
     setEditorEnabled(true);
     if (!state.fontCatalog.has(requestedName)) {
       if (state.inlineEditor) {
@@ -594,7 +596,8 @@ async function previewSelectedFont() {
       kind: "edit", origin: state.pendingEditOrigin,
       span: { ...state.selectedSpan, font: requestedName }, text: ui.selectedText.value,
     });
-    ui.selectionHelp.textContent = `Scansione · riscrittura con ${requestedName}. Dimensione stimata: controlla l'anteprima.`;
+    const label = source === "outline" ? "Testo in tracciati" : "Scansione";
+    ui.selectionHelp.textContent = `${label} · riscrittura con ${requestedName}. Controlla l'anteprima.`;
   }
   if (!state.inlineEditor?.content) return;
   if (!requestedName) return;
@@ -622,13 +625,13 @@ async function previewSelectedFont() {
   }
   state.inlineEditor.content.style.fontWeight = /bold/i.test(requestedName) ? "700" : "400";
   state.inlineEditor.content.style.fontStyle = /italic|oblique/i.test(requestedName) ? "italic" : "normal";
-  fitScannedTextPreview();
+  fitReplacementTextPreview();
 }
 
-function fitScannedTextPreview() {
+function fitReplacementTextPreview() {
   const editor = state.inlineEditor;
   const span = state.selectedSpan;
-  if (span?.source !== "ocr" || !editor?.content) return;
+  if (!editor?.content || !["ocr", "outline"].includes(span?.source)) return;
   const size = Number(ui.selectedSize.value) || Number(span.size);
   const context = document.createElement("canvas").getContext("2d");
   const style = editor.content.style;
@@ -740,7 +743,7 @@ function normalizedEditorText(value) {
 function updateCoherentButtonState() {
   const isEditableSelection = Boolean(
     state.selectedSpan
-    && state.selectedSpan.source !== "ocr"
+    && state.selectedSpan.source === "native"
     && state.activeTool === "edit"
     && !ui.selectedText.disabled,
   );
@@ -762,6 +765,7 @@ function setEditorEnabled(enabled) {
   if (!enabled) closeFontPicker();
   ui.selectedSize.disabled = !enabled || preservingScanDigits();
   ui.applyButton.disabled = !enabled || state.applyingEdit
+    || (state.selectedSpan?.source === "outline" && !state.fontCatalog.has(ui.selectedFont.value.trim()))
     || (state.selectedSpan?.source === "ocr" && (preservingScanDigits()
       ? !hasConservativeDigitChange() : !state.fontCatalog.has(ui.selectedFont.value.trim())));
   updateCoherentButtonState();
@@ -810,8 +814,9 @@ function clearSelection() {
   state.selectedObjectId = null;
   state.pendingEditOrigin = null;
   state.pendingAddition = null;
-  if (state.inlineEditor?.wrapper) state.inlineEditor.wrapper.remove();
+  const editor = state.inlineEditor;
   state.inlineEditor = null;
+  editor?.wrapper.remove();
   clearMediaDraft();
   state.annotationDraft = null;
   state.formFields = [];
@@ -853,27 +858,32 @@ function selectSpan(span, box, objectId = box?.dataset.objectId || null) {
   state.pendingEditOrigin = Array.isArray(span.origin) ? [...span.origin] : null;
   state.pendingAddition = null;
   ui.selectedText.value = span.text || "";
-  ui.selectedFont.value = span.source === "ocr" ? "" : deviceFontForPdfName(span.font)?.label || span.font || "";
-  ui.selectedFont.placeholder = span.source === "ocr" ? "Cifre della scansione originale" : "";
+  const outline = span.source === "outline";
+  const scan = span.source === "ocr";
+  ui.selectedFont.value = scan || outline ? "" : deviceFontForPdfName(span.font)?.label || span.font || "";
+  ui.selectedFont.placeholder = scan ? "Cifre della scansione originale" : outline ? "Scegli un carattere" : "";
   ui.scanFontNotice.classList.toggle("hidden", span.source !== "ocr");
   ui.selectedSize.value = Number.isFinite(Number(span.size)) ? Math.round(Number(span.size) * 100) / 100 : "";
-  ui.selectionHelp.textContent = span.source === "ocr"
+  ui.selectionHelp.textContent = scan
     ? `Pagina ${state.pageNumber} · scansione: correggi le cifre conservando l'aspetto originale, se isolabili.`
+    : outline
+      ? `Pagina ${state.pageNumber} · testo in tracciati. Scegli un carattere per riscrivere la parola. Lo stile può differire.`
     : `Pagina ${state.pageNumber} · font originale ${span.font || "non identificato"}`;
   ui.applyButton.textContent = "Applica Modifica";
   setEditorEnabled(true);
   if (state.inlineEditor?.wrapper) state.inlineEditor.wrapper.remove();
   state.inlineEditor = null;
-  if (span.source !== "ocr") createInlineTextEditor({
+  if (!scan && !outline) createInlineTextEditor({
     kind: "edit",
     origin: state.pendingEditOrigin,
     span,
     text: span.text || "",
   });
-  if (span.source !== "ocr" && state.fontCatalog.has(ui.selectedFont.value)) {
+  if (!scan && !outline && state.fontCatalog.has(ui.selectedFont.value)) {
     previewSelectedFont().catch((error) => console.warn("Anteprima font non disponibile:", error));
   }
   updateCoherentButtonState();
+  if (outline) ui.selectedText.focus({ preventScroll: true });
 }
 
 function makeTextBoxDirectlyInteractive(box, span, objectId = null) {
@@ -883,7 +893,7 @@ function makeTextBoxDirectlyInteractive(box, span, objectId = null) {
     startEvent.stopPropagation();
     selectSpan(span, box, objectId);
 
-    if (span.source === "ocr" || !Array.isArray(span.origin) || !state.inlineEditor) return;
+    if (span.source !== "native" || !Array.isArray(span.origin) || !state.inlineEditor) return;
     const editor = state.inlineEditor;
     const wrapper = editor.wrapper;
     const initialLeft = Number.parseFloat(wrapper.style.left) || 0;
@@ -1005,7 +1015,7 @@ function objectSelectionStatus(objectCount) {
   return "Nessun oggetto aggiunto riconosciuto in questa sessione. Puoi comunque cliccare un testo esistente.";
 }
 
-function createTextOverlay(spans, viewport) {
+function createTextOverlay(spans) {
   const fragment = document.createDocumentFragment();
   const claimedObjectIds = new Set();
 
@@ -1045,6 +1055,8 @@ async function renderPage(pageNumber) {
 
   const renderVersion = ++state.renderVersion;
   state.pageNumber = pageNumber;
+  state.textOverlayReady = false;
+  state.currentSpans = [];
   updateNavigation();
   clearSelection();
   ui.overlay.replaceChildren();
@@ -1150,7 +1162,8 @@ async function renderPage(pageNumber) {
   if (renderVersion !== state.renderVersion) return;
 
   state.currentSpans = spans;
-  createTextOverlay(spans, viewport);
+  createTextOverlay(spans);
+  state.textOverlayReady = true;
   if (state.activeTool === "select") {
     const objectCount = ui.overlay.querySelectorAll(".text-box.is-added-object").length;
     setStatus(objectSelectionStatus(objectCount));
@@ -1560,7 +1573,8 @@ async function applySelectedEdit({ movementOnly = false } = {}) {
       size: newSize,
       color: Number(span.color) || 0,
       source: span.source || "native",
-      confirm_font_substitution: span.source === "ocr" && !preserveScanDigits && state.fontCatalog.has(selectedFont),
+      confirm_font_substitution: ["ocr", "outline"].includes(span.source)
+        && !preserveScanDigits && state.fontCatalog.has(selectedFont),
       preserve_scan_digits: preserveScanDigits,
       original_text: span.text || "",
       background_color: Number.isFinite(Number(span.background_color)) ? Number(span.background_color) : 0xFFFFFF,
@@ -1594,7 +1608,7 @@ async function applySelectedEdit({ movementOnly = false } = {}) {
       ? `${result.changed_digits} cifre corrette usando la scansione originale. Il resto della riga è intatto. Ora puoi salvare la nuova versione.`
       : movementOnly
       ? `Testo spostato e salvato con ${result.font_used}.`
-      : `${span.source === "ocr" ? "Testo nell'immagine" : "Modifica"} applicato con ${result.font_used}.${result.size_used < newSize - 0.05 ? ` Dimensione adattata al riquadro: ${result.size_used.toFixed(1)} pt.` : ""} Ora puoi salvare la nuova versione.`);
+      : `${span.source === "ocr" ? "Testo nell'immagine aggiornato" : "Modifica applicata"} con ${result.font_used}.${result.size_used < newSize - 0.05 ? ` Dimensione adattata al riquadro: ${result.size_used.toFixed(1)} pt.` : ""} Ora puoi salvare la nuova versione.`);
   } finally {
     state.applyingEdit = false;
     if (state.selectedSpan) setEditorEnabled(true);
@@ -1873,6 +1887,7 @@ function createInlineTextEditor({ kind, origin, span, text }) {
   handle.textContent = "✥";
   handle.title = "Trascina per spostare il testo";
   handle.setAttribute("aria-label", "Sposta testo");
+  handle.classList.toggle("hidden", span.source === "outline");
 
   const content = document.createElement("div");
   content.className = "inline-text-content";
@@ -1895,7 +1910,7 @@ function createInlineTextEditor({ kind, origin, span, text }) {
 
   content.addEventListener("input", () => {
     ui.selectedText.value = content.textContent;
-    fitScannedTextPreview();
+    fitReplacementTextPreview();
     updateCoherentButtonState();
   });
   content.addEventListener("keydown", (event) => {
@@ -1941,7 +1956,7 @@ function distanceFromSpan(point, span) {
 
 function nearestTextStyle(point) {
   return state.currentSpans
-    .filter((span) => span.text && span.source !== "ocr")
+    .filter((span) => span.text && span.source === "native")
     .reduce((nearest, span) => {
       const distance = distanceFromSpan(point, span);
       return !nearest || distance < nearest.distance ? { span, distance } : nearest;
@@ -1950,6 +1965,7 @@ function nearestTextStyle(point) {
 
 function prepareTextAddition(event) {
   if (!(["add", "edit"].includes(state.activeTool)) || !state.pdf || state.applyingEdit) return;
+  if (!state.textOverlayReady) return;
   if (state.inlineEditor || event.target.closest(".text-box, .inline-text-editor")) return;
   event.preventDefault();
   event.stopPropagation();
@@ -1978,8 +1994,6 @@ function prepareTextAddition(event) {
     color: Number(style.color) || 0,
     ascender: Number(style.ascender) || 1,
   };
-
-  ui.overlay.replaceChildren();
 
   ui.selectedText.value = "";
   ui.selectedFont.value = state.pendingAddition.font;
@@ -2967,7 +2981,7 @@ ui.selectedText.addEventListener("input", () => {
   if (state.inlineEditor?.content && state.inlineEditor.content.textContent !== ui.selectedText.value) {
     state.inlineEditor.content.textContent = ui.selectedText.value;
   }
-  fitScannedTextPreview();
+  fitReplacementTextPreview();
   if (state.selectedSpan) setEditorEnabled(true);
   updateCoherentButtonState();
 });
@@ -3058,7 +3072,7 @@ ui.selectedSize.addEventListener("input", () => {
   state.inlineEditor.baselineOffset = size * state.inlineEditor.ascender * state.pageScale;
   const [, originTop] = backendPointToCss(origin);
   state.inlineEditor.wrapper.style.top = `${originTop - state.inlineEditor.baselineOffset}px`;
-  fitScannedTextPreview();
+  fitReplacementTextPreview();
 });
 
 ui.previousButton.addEventListener("click", () => {
@@ -3099,7 +3113,7 @@ function switchToTextTool(tool) {
   activateTextTool(tool);
   if (wasUsingTextTool) {
     clearSelection();
-    if (!state.renderTask) {
+    if (state.textOverlayReady) {
       if (tool === "select") {
         const objectCount = ui.overlay.querySelectorAll(".text-box.is-added-object").length;
         setStatus(objectSelectionStatus(objectCount));
@@ -3130,12 +3144,12 @@ document.addEventListener("pointerdown", (event) => {
   if (!(target instanceof Element)
     || target.closest(".inline-text-editor, .sidebar-right")) return;
 
-  event.preventDefault();
-  event.stopPropagation();
   if (!currentInlineText().trim()) {
     clearSelection();
     return;
   }
+  event.preventDefault();
+  event.stopPropagation();
   applyTextAddition().catch((error) => {
     console.error(error);
     setStatus(`Aggiunta non riuscita: ${error.message}`, true);

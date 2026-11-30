@@ -24,10 +24,16 @@ from pydantic import BaseModel, Field
 
 if __package__:
     from .scan_digits import ScanPreservationError, prepare_digit_corrections, apply_digit_corrections
-    from .native_text import NativeEditError, target as native_target, glyphs as native_glyphs, check_redaction, cid_word_edit
+    from .native_text import (
+        NativeEditError, target as native_target, glyphs as native_glyphs, check_redaction, cid_word_edit,
+        drawing_content, outlined_words, remove_outlined_word,
+    )
 else:
     from scan_digits import ScanPreservationError, prepare_digit_corrections, apply_digit_corrections
-    from native_text import NativeEditError, target as native_target, glyphs as native_glyphs, check_redaction, cid_word_edit
+    from native_text import (
+        NativeEditError, target as native_target, glyphs as native_glyphs, check_redaction, cid_word_edit,
+        drawing_content, outlined_words, remove_outlined_word,
+    )
 
 
 app = FastAPI(title="Tomorrow Now PDF Editor Backend", docs_url=None, redoc_url=None, openapi_url=None)
@@ -624,10 +630,11 @@ def require_scan_font_choice(font: str, confirmed: bool, new_text: str) -> None:
         raise HTTPException(status_code=422, detail="Seleziona un carattere disponibile nel catalogo prima di riscrivere la scansione.")
 
 
-def fitted_scan_font_size(page: fitz.Page, resource: str, text: str, size: float, rect: fitz.Rect, origin: Tuple[float, float]) -> float:
+def fitted_scan_font_size(page: fitz.Page, resource: str, text: str, size: float, rect: fitz.Rect,
+                          origin: Tuple[float, float], *, outlined: bool = False) -> float:
     """La dimensione OCR è una stima: non lasciare che la riga esca dall'area."""
     if len(text.splitlines()) > 1:
-        raise HTTPException(status_code=422, detail="Modifica una riga scansionata alla volta, senza aggiungere ritorni a capo.")
+        raise HTTPException(status_code=422, detail="Modifica il testo senza aggiungere ritorni a capo.")
     if not page.rect.contains(fitz.Point(origin)):
         raise HTTPException(status_code=422, detail="La posizione del testo è fuori dalla pagina.")
     available_width = min(rect.width, page.rect.x1 - origin[0])
@@ -640,7 +647,8 @@ def fitted_scan_font_size(page: fitz.Page, resource: str, text: str, size: float
     if width > 0:
         fitted = min(fitted, size * available_width / width)
     if fitted < 5 or available_width <= 0:
-        raise HTTPException(status_code=422, detail="Il nuovo testo non entra nel riquadro della scansione a una dimensione leggibile. Accorcialo oppure usa il documento sorgente.")
+        area = "della parola" if outlined else "della scansione"
+        raise HTTPException(status_code=422, detail=f"Il nuovo testo non entra nel riquadro {area} a una dimensione leggibile. Accorcialo oppure usa il documento sorgente.")
     return fitted
 
 
@@ -1309,7 +1317,7 @@ def native_text_spans(page: fitz.Page) -> List[Dict[str, Any]]:
     for block in page.get_text("dict")["blocks"]:
         for line in block.get("lines", []):
             for span in line.get("spans", []):
-                if not visible_text_span(span):
+                if not visible_text_span(span) or not span["text"].strip():
                     continue
                 font_name = canonical_span_font_name(page, span["font"])
                 spans.append({
@@ -1583,6 +1591,8 @@ def inspect_text(req: InspectRequest):
     try:
         page = document[req.page_num]
         text_spans, ocr_count = page_text_spans(source_path, req.page_num, page)
+        outline_targets, _ = outlined_words(page)
+        text_spans.extend(target.span for target in outline_targets)
 
         return {
             "page_num": req.page_num,
@@ -1821,6 +1831,52 @@ def batch_edit_text(req: BatchEditTextRequest):
         save_path.unlink(missing_ok=True)
 
 
+def edit_outlined_word(page: fitz.Page, req: EditTextRequest, save_path: Path) -> Dict[str, Any]:
+    targets, drawings = outlined_words(page)
+    matches = [target for target in targets if target.span["text"] == req.original_text
+               and max(abs(a - b) for a, b in zip(target.span["bbox"], req.bbox)) < .05]
+    if len(matches) != 1:
+        raise NativeEditError("La parola in tracciati non è verificabile. Selezionala di nuovo.")
+    target = matches[0]
+    origin = target.span["origin"]
+    if req.preserve_scan_digits or max(abs(a - b) for a, b in zip(origin, req.origin)) > .05:
+        raise NativeEditError("La parola in tracciati si può riscrivere nella sua posizione originale.")
+
+    font_resource = None
+    font_used = req.font
+    size_used = req.size
+    if req.new_text:
+        if not req.confirm_font_substitution or not (local_font_match(req.font) or bundled_font_match(req.font)):
+            raise NativeEditError("Scegli un font dal catalogo per riscrivere la parola in tracciati.")
+        font_resource, font_used = resolve_text_font(
+            page, req.font, None, req.new_text, allow_original_resource=False, allow_font_substitution=False,
+        )
+        size_used = fitted_scan_font_size(page, font_resource, req.new_text, req.size,
+                                         fitz.Rect(target.span["bbox"]), origin, outlined=True)
+
+    remaining, remaining_drawings = remove_outlined_word(page, target, drawings)
+    if font_resource:
+        # Redaction can strip an unused font resource inserted during preflight.
+        font_resource, font_used = resolve_text_font(
+            page, req.font, None, req.new_text, allow_original_resource=False, allow_font_substitution=False,
+        )
+        if not page.insert_text(fitz.Point(origin), req.new_text, fontname=font_resource, fontsize=size_used,
+                                color=fitz.sRGB_to_pdf(target.span["color"]), overlay=True):
+            raise NativeEditError("Il font scelto non ha prodotto testo. Nessuna modifica salvata.")
+
+    page.parent.save(save_path, garbage=4, deflate=True, preserve_metadata=True)
+    with fitz.open(save_path) as verified:
+        checked = verified[req.page_num]
+        after = native_glyphs(checked)
+        if remaining - after or drawing_content(checked.get_drawings(extended=True)) != remaining_drawings:
+            raise NativeEditError("La modifica toccherebbe altri caratteri o elementi grafici. Nessuna modifica salvata.")
+        inserted = after - remaining
+        replacement = "".join(entry[0][0] for entry in sorted(inserted.elements(), key=lambda item: item[0][1]))
+        if normalized_repeated_text(replacement) != normalized_repeated_text(req.new_text):
+            raise NativeEditError("Il nuovo testo non è verificabile. Nessuna modifica salvata.")
+    return {"font_used": font_used, "font_resource": font_resource, "size_used": size_used, "edit_mode": "outline"}
+
+
 @app.post("/edit-text")
 def edit_text(req: EditTextRequest):
     source_path, document = validate_document(req.file_path, req.page_num)
@@ -1832,6 +1888,12 @@ def edit_text(req: EditTextRequest):
         rect = fitz.Rect(req.bbox)
         if rect.is_empty or rect.is_infinite or not page.rect.intersects(rect):
             raise HTTPException(status_code=400, detail="Coordinate del testo non valide")
+
+        if req.source == "outline":
+            result = edit_outlined_word(page, req, save_path)
+            document.close()
+            os.replace(save_path, output_path)
+            return {"status": "ok", "output_path": str(output_path), **result}
 
         is_ocr_text = req.source == "ocr"
         native_selection = None

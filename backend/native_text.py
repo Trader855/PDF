@@ -126,6 +126,100 @@ def check_redaction(page, before, targets):
         raise NativeEditError('La modifica toccherebbe altri caratteri. Nessuna modifica salvata.')
 
 
+@dataclass
+class OutlinedWord:
+    span: dict
+    paths: tuple
+    labels: set
+    ink: fitz.Rect
+
+
+def outlined_words(page):
+    """Identify the Skia pattern of one painted path followed by one hidden glyph."""
+    if page.rotation or not (page.parent.metadata.get('producer') or '').startswith('Skia/PDF'):
+        return [], []
+    if not any(font[2] == 'Type3' for font in page.get_fonts()):
+        return [], []
+
+    drawings = page.get_drawings(extended=True)
+    paths = {drawing['seqno']: drawing for drawing in drawings
+             if drawing['type'] == 'f' and drawing['fill_opacity'] == 1}
+    matches = defaultdict(list)
+    for trace in page.get_texttrace():
+        if trace['type'] != 3 or trace['font'] != 'Unnamed-T3' or trace['dir'] != (1., 0.):
+            continue
+        if len(trace['chars']) != 1 or trace['seqno'] - 1 not in paths:
+            continue
+        code, _, origin, bbox = trace['chars'][0]
+        if not 0 <= code <= 0x10ffff:
+            continue
+        path = paths[trace['seqno'] - 1]
+        glyph_box = fitz.Rect(bbox)
+        ink = path['rect']
+        if ink.is_empty or not glyph_box.contains((ink.tl + ink.br) / 2):
+            continue
+        margin = trace['size'] * .2
+        if not (glyph_box + (-margin, -margin, margin, margin)).contains(ink):
+            continue
+        matches[_label(chr(code), origin, trace['font'])].append(path)
+
+    targets = []
+    blocks = page.get_text('rawdict', flags=fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_IMAGES)['blocks']
+    for block in blocks:
+        for line in block.get('lines', ()):
+            if line['dir'] != (1., 0.):
+                continue
+            for span in line['spans']:
+                if _visible(span) or span['font'] != 'Unnamed-T3':
+                    continue
+                chars = span['chars']
+                content = ''.join(char['c'] for char in chars)
+                if not content.strip() or len(content) > 2000 or any(char.isspace() for char in content):
+                    continue
+                labels = {_label(char['c'], char['origin'], span['font']) for char in chars}
+                if len(labels) != len(chars) or any(len(matches[label]) != 1 for label in labels):
+                    continue
+                paired = [matches[label][0] for label in labels]
+                colors = {path['fill'] for path in paired}
+                if len(colors) != 1 or len(next(iter(colors))) != 3:
+                    continue
+                color = next(iter(colors))
+                srgb = sum(round(value * 255) << shift for value, shift in zip(color, (16, 8, 0)))
+                ink = fitz.Rect()
+                for path in paired:
+                    ink |= path['rect']
+                targets.append(OutlinedWord({
+                    'text': content, 'bbox': span['bbox'], 'origin': span['origin'],
+                    'size': span['size'], 'ascender': span['ascender'], 'descender': span['descender'],
+                    'font': '', 'color': srgb,
+                    'source': 'outline',
+                }, tuple(path['seqno'] for path in paired), labels, ink))
+    return targets, drawings
+
+
+def drawing_content(drawings, excluded=()):
+    return [{key: value for key, value in drawing.items() if key != 'seqno'}
+            for drawing in drawings if drawing.get('seqno') not in excluded]
+
+
+def remove_outlined_word(page, target, drawings):
+    rect = target.ink + (-.01, -.01, .01, .01)
+    if any(fitz.Rect(link['from']).intersects(rect) for link in page.get_links()):
+        raise NativeEditError('La selezione contiene un collegamento. Nessuna modifica salvata.')
+    if any(annot.type[0] == fitz.PDF_ANNOT_REDACT for annot in page.annots() or ()):
+        raise NativeEditError('La pagina contiene redazioni in sospeso. Nessuna modifica salvata.')
+
+    before = glyphs(page)
+    removed = Counter({key: count for key, count in before.items() if key[0] in target.labels and key[5] == 3})
+    remaining = before - removed
+    remaining_drawings = drawing_content(drawings, target.paths)
+    page.add_redact_annot(rect, fill=None, cross_out=False)
+    page.apply_redactions(images=0, graphics=1, text=0)
+    if glyphs(page) != remaining or drawing_content(page.get_drawings(extended=True)) != remaining_drawings:
+        raise NativeEditError('La modifica toccherebbe altri caratteri o elementi grafici. Nessuna modifica salvata.')
+    return remaining, remaining_drawings
+
+
 def _numeric_array(doc, value, depth=0, budget=None, visited=None):
     if budget is None: budget = [20_000]
     if visited is None: visited = set()
