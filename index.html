@@ -840,6 +840,15 @@
       opacity: 1;
     }
 
+    .text-group-outline {
+      position: absolute;
+      pointer-events: none;
+      outline: 1.5px solid var(--accent);
+      outline-offset: 3px;
+      border-radius: 2px;
+      background: rgb(59 111 245 / 6%);
+    }
+
     .text-box.is-dragging {
       cursor: grabbing;
       border-color: #f5a623;
@@ -1000,6 +1009,12 @@
     }
 
     .segmented-options { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
+    #text-scope { display: flex; gap: 3px; margin-bottom: 12px; padding: 3px; border-radius: 9px; background: #edf1f8; }
+    #text-scope button { flex: 1; padding: 7px 3px; border: 0; border-radius: 7px; color: #48556b; background: transparent; cursor: pointer; font-size: 11px; }
+    #text-scope button[aria-pressed="true"] { color: var(--accent-strong); background: white; font-weight: 650; box-shadow: 0 1px 3px #16285320; }
+    #text-scope button:disabled { opacity: .6; cursor: default; }
+    #selected-text.is-paragraph { min-height: 205px; }
+    .inline-text-editor.is-line .inline-text-content { max-width: none; white-space: pre; overflow-x: auto; }
     .annotation-kind, .form-kind { min-height: 34px; cursor: pointer; border: 1px solid #dfe3e9; border-radius: 8px; background: white; color: #555e6a; font-size: 11px; }
     .annotation-kind.is-active, .form-kind.is-active { border-color: #9eb4f5; background: var(--accent-soft); color: var(--accent-strong); }
     .form-create-button { width: 100%; margin-top: 4px; }
@@ -1466,6 +1481,11 @@
         <div class="inspector-content">
           <p class="section-label">Contenuto e stile</p>
           <div id="text-properties" class="property-card">
+            <div id="text-scope" class="hidden" role="group" aria-label="Testo da modificare">
+              <button type="button" data-scope="fragment">Frammento</button>
+              <button type="button" data-scope="line">Riga</button>
+              <button type="button" data-scope="paragraph">Paragrafo</button>
+            </div>
             <div class="field">
               <label for="selected-text">Testo</label>
               <textarea id="selected-text" disabled placeholder="Seleziona o aggiungi un testo…"></textarea>

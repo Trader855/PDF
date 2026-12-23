@@ -19,6 +19,9 @@ const root = path.resolve(__dirname, '..');
   const caseText = path.join(documents, 'case-text.pdf');
   const cidWord = path.join(documents, 'cid-word.pdf');
   const outlinedWord = path.join(documents, 'outlined.pdf');
+  const phrase = path.join(documents, 'frase.pdf');
+  execFileSync(virtualEnvironmentPython(root), ['-c',
+    'import sys; sys.path.insert(0,"tests"); from test_text_groups import fixture; fixture(sys.argv[1])', phrase], { cwd: root });
   execFileSync(virtualEnvironmentPython(root), ['-c',
     'import fitz,sys; from pathlib import Path; p=Path(sys.argv[1]); d=fitz.open(); [(d.new_page().insert_text((72,72),"DATA 05/08/2026 PAGINA %d"%i)) for i in range(1,26)]; d.save(p/"relazione finale.pdf"); d.save(p/"allegato protetto.pdf",encryption=fitz.PDF_ENCRYPT_AES_256,owner_pw="owner",user_pw="test-password"); d.close(); d=fitz.open(); s=d.new_page(width=595,height=400); s.insert_text((72,140),"SCANSIONE 05/08/2026",fontsize=32); png=s.get_pixmap(matrix=fitz.Matrix(2,2),alpha=False).tobytes("png"); d.close(); d=fitz.open(); s=d.new_page(width=595,height=400); s.insert_image(s.rect,stream=png); d.save(p/"scansione sintetica.pdf"); d.close()', documents]);
   execFileSync(virtualEnvironmentPython(root), ['-c',
@@ -307,6 +310,28 @@ const root = path.resolve(__dirname, '..');
     await page.locator('.text-box[title="VICINO"]').waitFor();
     assert.equal(await outline.count(), 0);
     console.log('QA: outlined word is selectable after an empty draft and replaces the visible and searchable text.');
+    await page.locator('#pdf-file-input').setInputFiles(phrase);
+    await page.waitForFunction(() => document.querySelector('#status').textContent.includes('PDF caricato'));
+    await page.locator('#edit-mode').click();
+    await page.locator('.text-box[title="Torino"]').click();
+    assert.equal(await page.locator('#selected-text').inputValue(), 'La nostra sede si trova a Torino');
+    await page.locator('[data-scope="fragment"]').click();
+    assert.equal(await page.locator('#selected-text').inputValue(), 'Torino');
+    await page.locator('[data-scope="paragraph"]').click();
+    if (process.env.QA_GROUP_SCREENSHOT) await page.screenshot({ path: process.env.QA_GROUP_SCREENSHOT });
+    assert.equal(await page.locator('#selected-text').inputValue(), 'La nostra sede si trova a Torino\ne apre ogni mattina alle nove.');
+    await page.locator('#selected-text').fill('La sede apre oggi a Milano\ne chiude alle ore diciotto.');
+    assert.ok(await page.locator('[data-scope="line"]').isDisabled());
+    await page.evaluate(() => {
+      window.confirm = () => false;
+    });
+    await page.locator('.text-box[title="Torino"]').click();
+    assert.equal(await page.locator('#selected-text').inputValue(), 'La sede apre oggi a Milano\ne chiude alle ore diciotto.');
+    await page.evaluate(() => { delete window.confirm; });
+    await page.locator('#apply-edit').click();
+    await page.locator('.text-box[title="La sede apre oggi a Milano"]').waitFor();
+    await page.locator('.text-box[title="e chiude alle ore diciotto."]').waitFor();
+    console.log('QA: fragment, line and paragraph switch and save in one operation.');
     assert.deepEqual(errors, []);
     console.log('Electron UI QA OK: open, edit, font preview, page 25, bounded thumbnails, password-protected insertion, IPC boundary.');
   } catch (error) {

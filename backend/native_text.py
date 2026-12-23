@@ -5,6 +5,7 @@ It is not a font reconstructor or a generic PDF content-stream interpreter.
 """
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from itertools import groupby
 import math
 import re
 
@@ -49,8 +50,14 @@ class NativeTarget:
     removed: Counter
 
 
-def target(page, bbox, start=0, end=None, whole_line=False):
-    lines = [l for b in page.get_text('rawdict')['blocks'] for l in b.get('lines', [])]
+def selection_context(page):
+    flags = fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_IMAGES
+    lines = [l for b in page.get_text('rawdict', flags=flags)['blocks'] for l in b.get('lines', [])]
+    return lines, glyphs(page)
+
+
+def target(page, bbox, start=0, end=None, whole_line=False, context=None):
+    lines, before = context or selection_context(page)
     raw = [s for l in lines for s in l.get('spans', [])]
     candidates = [(s,l) for l in lines for s in l.get('spans', []) if _visible(s)
                   and max(abs(a-b) for a, b in zip(s['bbox'], bbox)) < .05]
@@ -72,7 +79,6 @@ def target(page, bbox, start=0, end=None, whole_line=False):
         rect |= fitz.Rect(char['bbox'])
     labels = {_label(c['c'], c['origin'], span['font']) for c in chars}
     # Only actual drawn glyphs count: extracted spaces may be synthetic.
-    before = glyphs(page)
     drawn_labels = {key[0] for key in before}
     removed = Counter({key: count for key, count in before.items() if key[0] in labels and key[5] != 3 and key[6] > 0})
     if not removed:
@@ -134,6 +140,22 @@ class OutlinedWord:
     ink: fitz.Rect
 
 
+def _outline_runs(spans):
+    # MuPDF sometimes coalesces separately painted words with an inferred space.
+    # Such a space has no painted path and cannot be paired as a glyph.
+    for span in spans:
+        if _visible(span) or span['font'] != 'Unnamed-T3':
+            continue
+        for space, group in groupby(span['chars'], key=lambda c: c['c'].isspace()):
+            if space:
+                continue
+            chars = list(group)
+            box = fitz.Rect(chars[0]['bbox'])
+            for char in chars[1:]:
+                box |= fitz.Rect(char['bbox'])
+            yield {**span, 'chars': chars, 'bbox': tuple(box), 'origin': chars[0]['origin']}
+
+
 def outlined_words(page):
     """Identify the Skia pattern of one painted path followed by one hidden glyph."""
     if page.rotation or not (page.parent.metadata.get('producer') or '').startswith('Skia/PDF'):
@@ -169,9 +191,7 @@ def outlined_words(page):
         for line in block.get('lines', ()):
             if line['dir'] != (1., 0.):
                 continue
-            for span in line['spans']:
-                if _visible(span) or span['font'] != 'Unnamed-T3':
-                    continue
+            for span in _outline_runs(line['spans']):
                 chars = span['chars']
                 content = ''.join(char['c'] for char in chars)
                 if not content.strip() or len(content) > 2000 or any(char.isspace() for char in content):
@@ -203,17 +223,23 @@ def drawing_content(drawings, excluded=()):
 
 
 def remove_outlined_word(page, target, drawings):
-    rect = target.ink + (-.01, -.01, .01, .01)
-    if any(fitz.Rect(link['from']).intersects(rect) for link in page.get_links()):
+    return remove_outlined_words(page, [target], drawings)
+
+
+def remove_outlined_words(page, targets, drawings):
+    rects = [target.ink + (-.01, -.01, .01, .01) for target in targets]
+    if any(fitz.Rect(link['from']).intersects(rect) for link in page.get_links() for rect in rects):
         raise NativeEditError('La selezione contiene un collegamento. Nessuna modifica salvata.')
     if any(annot.type[0] == fitz.PDF_ANNOT_REDACT for annot in page.annots() or ()):
         raise NativeEditError('La pagina contiene redazioni in sospeso. Nessuna modifica salvata.')
 
     before = glyphs(page)
-    removed = Counter({key: count for key, count in before.items() if key[0] in target.labels and key[5] == 3})
+    labels = set().union(*(target.labels for target in targets))
+    removed = Counter({key: count for key, count in before.items() if key[0] in labels and key[5] == 3})
     remaining = before - removed
-    remaining_drawings = drawing_content(drawings, target.paths)
-    page.add_redact_annot(rect, fill=None, cross_out=False)
+    remaining_drawings = drawing_content(drawings, {p for target in targets for p in target.paths})
+    for rect in rects:
+        page.add_redact_annot(rect, fill=None, cross_out=False)
     page.apply_redactions(images=0, graphics=1, text=0)
     if glyphs(page) != remaining or drawing_content(page.get_drawings(extended=True)) != remaining_drawings:
         raise NativeEditError('La modifica toccherebbe altri caratteri o elementi grafici. Nessuna modifica salvata.')

@@ -80,6 +80,40 @@ test('Actual backend: native CID word fidelity survives freezing and IPC', { tim
   }
 });
 
+test('Actual backend edits fragmented paragraphs in one operation without touching other cells', { timeout: 60000 }, async () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'pdf-group-test-'));
+  let session;
+  try {
+    const sourcePath = path.join(temp, 'frase.pdf');
+    execFileSync(python, ['-c',
+      'import sys; sys.path.insert(0,"tests"); from test_text_groups import fixture; fixture(sys.argv[1])',
+      sourcePath], { cwd: root });
+    const packaged = process.env.QA_BACKEND_EXECUTABLE;
+    session = new BackendSession({ executable: packaged || python,
+      args: packaged ? [] : [path.join(root, 'backend/main.py')], cwd: root,
+      fonts: process.env.QA_FONTS_DIRECTORY || path.join(root, 'assets/fonts'), tempRoot: temp, log: () => {} });
+    await session.ready;
+    const source = session.files.register(sourcePath);
+    const original = fs.readFileSync(source);
+    const inspect = file_path => session.request('/inspect-text', { file_path, page_num: 0 });
+    const { spans, text_groups: [group] } = await inspect(source);
+    assert.equal(group.length, 2);
+    const replacement = ['La sede apre oggi a Milano', 'e chiude alle ore diciotto.'];
+    const result = await session.request('/edit-text', {
+      ...spans[group[0].indices[0]], file_path: source, page_num: 0, scope: 'paragraph',
+      original_text: group.map(row => row.text).join('\n'), new_text: replacement.join('\n'),
+    });
+    assert.equal(result.edit_mode, 'paragraph');
+    const edited = (await inspect(result.output_path)).spans.map(span => span.text);
+    for (const text of [...replacement, 'Vicino', 'Colonna', 'Importo']) assert.ok(edited.includes(text));
+    assert.ok(!edited.some(text => text.includes('Torino')));
+    assert.deepEqual(fs.readFileSync(source), original);
+  } finally {
+    if (session) await session.stop();
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
 test('Actual backend: private pipe, ephemeral port, auth, fonts, passwords, round trip and cleanup', { timeout: 80000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'pdf-session-test-'));
   // Occupy the old fixed port when available: the app must not connect to it.

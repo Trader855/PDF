@@ -128,6 +128,7 @@ const ui = {
   findCloseButton: document.querySelector("#find-close"),
   selectionHelp: document.querySelector("#selection-help"),
   selectedText: document.querySelector("#selected-text"),
+  textScope: document.querySelector("#text-scope"),
   selectedFont: document.querySelector("#selected-font"),
   scanFontNotice: document.querySelector("#scan-font-notice"),
   fontPickerToggle: document.querySelector("#font-picker-toggle"),
@@ -156,6 +157,7 @@ const state = {
   originalName: "",
   pageNumber: 1,
   selectedSpan: null,
+  textChoices: null,
   pendingEditOrigin: null,
   pendingAddition: null,
   inlineEditor: null,
@@ -582,6 +584,10 @@ function closeFontPicker() {
 async function previewSelectedFont() {
   const requestedName = ui.selectedFont.value.trim();
   const source = state.selectedSpan?.source;
+  if (state.selectedSpan?.scope === "paragraph") {
+    setEditorEnabled(true);
+    return;
+  }
   if (source === "ocr" || source === "outline") {
     setEditorEnabled(true);
     if (!state.fontCatalog.has(requestedName)) {
@@ -744,6 +750,7 @@ function updateCoherentButtonState() {
   const isEditableSelection = Boolean(
     state.selectedSpan
     && state.selectedSpan.source === "native"
+    && !state.selectedSpan.scope
     && state.activeTool === "edit"
     && !ui.selectedText.disabled,
   );
@@ -759,6 +766,10 @@ function updateCoherentButtonState() {
 }
 
 function setEditorEnabled(enabled) {
+  for (const button of ui.textScope.children) {
+    button.disabled = state.applyingEdit || currentInlineText() !== state.selectedSpan?.text;
+    button.title = button.disabled ? "Applica la modifica prima di cambiare selezione" : "";
+  }
   ui.selectedText.disabled = !enabled;
   ui.selectedFont.disabled = !enabled;
   ui.fontPickerToggle.disabled = !enabled;
@@ -810,6 +821,7 @@ function clearMediaDraft() {
 }
 
 function clearSelection() {
+  resetTextChoices();
   state.selectedSpan = null;
   state.selectedObjectId = null;
   state.pendingEditOrigin = null;
@@ -847,11 +859,70 @@ function clearSelection() {
   setEditorEnabled(false);
 }
 
-function selectSpan(span, box, objectId = box?.dataset.objectId || null) {
+function resetTextChoices() {
+  ui.overlay.querySelector(".text-group-outline")?.remove();
+  state.textChoices = null;
+  ui.textScope.classList.add("hidden");
+  ui.selectedText.classList.remove("is-paragraph");
+}
+
+function chooseTextUnit(span, box, objectId, scope) {
+  const choices = { fragment: [Number(box.dataset.spanIndex)] };
+  if (!objectId && state.activeTool === "edit" && span.group) {
+    const available = (indices) => indices.every(i => !ui.overlay.children[i]?.dataset.objectId);
+    if (span.row.indices.length > 1 && available(span.row.indices)) choices.line = span.row.indices;
+    const indices = span.group.flatMap(row => row.indices);
+    if (span.group.length > 1 && available(indices)) choices.paragraph = indices;
+  }
+  scope ||= choices.line ? "line" : "fragment";
+  const indices = choices[scope];
+  state.textChoices = { span, box, objectId, scope };
+  ui.textScope.classList.toggle("hidden", Object.keys(choices).length === 1);
+  ui.selectedText.classList.toggle("is-paragraph", scope === "paragraph");
+  for (const button of ui.textScope.children) {
+    button.hidden = !choices[button.dataset.scope];
+    button.setAttribute("aria-pressed", String(button.dataset.scope === scope));
+    if (button.dataset.scope === "fragment") {
+      button.textContent = choices.line ? (/\s/.test(span.text.trim()) ? "Frammento" : "Parola") : "Riga";
+    }
+  }
+  ui.overlay.querySelector(".text-group-outline")?.remove();
+  if (scope === "fragment") {
+    box.classList.add("is-selected");
+    return span;
+  }
+  const bounds = indices.map(i => state.currentSpans[i].bbox);
+  const bbox = [Math.min(...bounds.map(b => b[0])), Math.min(...bounds.map(b => b[1])),
+    Math.max(...bounds.map(b => b[2])), Math.max(...bounds.map(b => b[3]))];
+  const [left, top, right, bottom] = backendRectToCss(bbox);
+  const outline = document.createElement("div");
+  outline.className = "text-group-outline";
+  Object.assign(outline.style, { left: `${left}px`, top: `${top}px`,
+    width: `${right-left}px`, height: `${bottom-top}px` });
+  ui.overlay.appendChild(outline);
+  const first = state.currentSpans[indices[0]];
+  return { ...first, scope, anchor: first.bbox, bbox,
+    text: scope === "line" ? span.row.text : span.group.map(row => row.text).join("\n") };
+}
+
+ui.textScope.addEventListener("click", event => {
+  const choice = state.textChoices;
+  const scope = event.target.dataset.scope;
+  if (!choice || !scope || scope === choice.scope || state.applyingEdit) return;
+  selectSpan(choice.span, choice.box, choice.objectId, scope);
+});
+
+function canLeaveTextGroup() {
+  return !state.selectedSpan?.scope || currentInlineText() === state.selectedSpan.text ||
+    window.confirm("Cambiare selezione e scartare il testo non applicato?");
+}
+
+function selectSpan(span, box, objectId = box?.dataset.objectId || null, scope) {
+  if (!canLeaveTextGroup()) return false;
   ui.overlay.querySelectorAll(".is-selected").forEach((item) => {
     item.classList.remove("is-selected");
   });
-  box.classList.add("is-selected");
+  span = chooseTextUnit(span, box, objectId, scope);
 
   state.selectedSpan = span;
   state.selectedObjectId = objectId || null;
@@ -869,10 +940,21 @@ function selectSpan(span, box, objectId = box?.dataset.objectId || null) {
     : outline
       ? `Pagina ${state.pageNumber} · testo in tracciati. Scegli un carattere per riscrivere la parola. Lo stile può differire.`
     : `Pagina ${state.pageNumber} · font originale ${span.font || "non identificato"}`;
-  ui.applyButton.textContent = "Applica Modifica";
-  setEditorEnabled(true);
   if (state.inlineEditor?.wrapper) state.inlineEditor.wrapper.remove();
   state.inlineEditor = null;
+  ui.applyButton.textContent = "Applica Modifica";
+  setEditorEnabled(true);
+  if (span.scope === "paragraph") {
+    ui.selectionHelp.textContent = `${span.group.length} righe · Modifica il testo qui sotto. Incolla una frase unica per distribuirla sulle righe disponibili.${outline ? " Scegli un font: lo stile può cambiare." : ""}`;
+    ui.selectedText.focus({ preventScroll: true });
+    ui.selectedText.select();
+    return;
+  }
+  if (span.scope === "line") {
+    ui.selectionHelp.textContent = outline
+      ? "Riga in tracciati · Scegli un carattere per riscriverla. Lo stile può cambiare."
+      : "Riga intera · Scrivi sul PDF. Scegli il frammento per spostarlo o modificarlo da solo.";
+  }
   if (!scan && !outline) createInlineTextEditor({
     kind: "edit",
     origin: state.pendingEditOrigin,
@@ -891,7 +973,13 @@ function makeTextBoxDirectlyInteractive(box, span, objectId = null) {
     if (startEvent.button !== 0 || state.applyingEdit) return;
     startEvent.preventDefault();
     startEvent.stopPropagation();
-    selectSpan(span, box, objectId);
+    if (selectSpan(span, box, objectId) === false) return;
+    if (state.selectedSpan.scope) {
+      const content = state.inlineEditor?.content;
+      const caret = content && document.caretPositionFromPoint(startEvent.clientX, startEvent.clientY);
+      if (caret && content.contains(caret.offsetNode)) window.getSelection().collapse(caret.offsetNode, caret.offset);
+      return;
+    }
 
     if (span.source !== "native" || !Array.isArray(span.origin) || !state.inlineEditor) return;
     const editor = state.inlineEditor;
@@ -972,7 +1060,13 @@ async function inspectCurrentPage() {
     }),
   });
 
-  return Array.isArray(result.spans) ? result.spans : [];
+  const spans = Array.isArray(result.spans) ? result.spans : [];
+  for (const group of result.text_groups || []) {
+    for (const row of group) {
+      for (const i of row.indices) Object.assign(spans[i], { row, group });
+    }
+  }
+  return spans;
 }
 
 function trackedTextObjectForSpan(span, claimedObjectIds) {
@@ -1565,7 +1659,8 @@ async function applySelectedEdit({ movementOnly = false } = {}) {
       file_path: activePdfPath(),
       output_path: null,
       page_num: state.pageNumber - 1,
-      bbox: span.bbox,
+      bbox: span.anchor || span.bbox,
+      scope: span.scope || "fragment",
       origin: state.pendingEditOrigin,
       new_text: newText,
       font: selectedFont,
@@ -1887,7 +1982,7 @@ function createInlineTextEditor({ kind, origin, span, text }) {
   handle.textContent = "✥";
   handle.title = "Trascina per spostare il testo";
   handle.setAttribute("aria-label", "Sposta testo");
-  handle.classList.toggle("hidden", span.source === "outline");
+  handle.classList.toggle("hidden", span.source === "outline" || Boolean(span.scope));
 
   const content = document.createElement("div");
   content.className = "inline-text-content";
@@ -1902,6 +1997,10 @@ function createInlineTextEditor({ kind, origin, span, text }) {
   content.style.fontWeight = /bold/i.test(span.font || "") ? "700" : "400";
   content.style.fontStyle = /italic|oblique/i.test(span.font || "") ? "italic" : "normal";
   content.style.color = pdfColorToCss(span.color);
+  if (span.scope === "line") {
+    wrapper.classList.add("is-line");
+    content.style.width = `${(span.bbox[2] - span.bbox[0]) * state.pageScale + 6}px`;
+  }
 
   wrapper.append(handle, content);
   ui.stage.appendChild(wrapper);
@@ -1911,9 +2010,11 @@ function createInlineTextEditor({ kind, origin, span, text }) {
   content.addEventListener("input", () => {
     ui.selectedText.value = content.textContent;
     fitReplacementTextPreview();
+    if (kind === "edit") setEditorEnabled(true);
     updateCoherentButtonState();
   });
   content.addEventListener("keydown", (event) => {
+    if (span.scope === "line" && event.key === "Enter") event.preventDefault();
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
       event.preventDefault();
       ui.applyButton.click();
@@ -1969,6 +2070,7 @@ function prepareTextAddition(event) {
   if (state.inlineEditor || event.target.closest(".text-box, .inline-text-editor")) return;
   event.preventDefault();
   event.stopPropagation();
+  if (!canLeaveTextGroup()) return;
 
   const canvasRect = ui.canvas.getBoundingClientRect();
   const cssX = event.clientX - canvasRect.left;
@@ -1985,6 +2087,7 @@ function prepareTextAddition(event) {
     color: 0,
   };
 
+  resetTextChoices();
   state.selectedSpan = null;
   state.pendingAddition = {
     origin: [point.x, point.y],
@@ -3103,7 +3206,7 @@ ui.zoomInput.addEventListener("keydown", (event) => {
 ui.zoomInput.addEventListener("blur", () => setZoomPercent(ui.zoomInput.value));
 
 function switchToTextTool(tool) {
-  if (!state.pdf) return;
+  if (!state.pdf || state.applyingEdit || !canLeaveTextGroup()) return;
   if (!activePdfPath()) {
     setStatus("Questa è la versione aperta nel browser. Avvia Tomorrow Now PDF Editor per modificare e salvare il PDF.", true);
     return;

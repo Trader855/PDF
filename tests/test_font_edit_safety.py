@@ -234,7 +234,7 @@ class FontEditSafetyTests(unittest.TestCase):
         self.assertEqual(inspected["spans"][0]["source"], "ocr")
         self.assertEqual(inspected["spans"][0]["font"], "")
 
-    def outlined_fixture(self, *, extra_graphic=False):
+    def outlined_fixture(self, *, extra_graphic=False, phrase=False):
         source = self.root / "outlined.pdf"
         with fitz.open() as doc:
             page = doc.new_page(width=240, height=160)
@@ -253,16 +253,36 @@ class FontEditSafetyTests(unittest.TestCase):
             contents = doc.get_new_xref()
             doc.update_object(contents, "<< >>")
             extra = b"1 0 0 rg 45 83 2 3 re f\n" if extra_graphic else b""
+            tail = (b"68 80 9 13 re f\nBT /FT 18 Tf 3 Tr 1 0 0 1 68 80 Tm (A) Tj ET\n"
+                    if phrase else b"")
             doc.update_stream(contents, b"1 g 0 0 240 160 re f\n" + extra +
                 b"0 0 1 rg 40 80 9 13 re f\n"
                 b"BT /FT 18 Tf 3 Tr 1 0 0 1 40 80 Tm (A) Tj ET\n"
                 b"51 81 9 12 re f\n"
-                b"BT /FT 18 Tf 3 Tr 1 0 0 1 50.8 80 Tm (B) Tj ET\n")
+                b"BT /FT 18 Tf 3 Tr 1 0 0 1 50.8 80 Tm (B) Tj ET\n" + tail)
             page.set_contents(contents)
             page.insert_text((86, 80), "VICINO", fontsize=11)
             page.insert_text((40, 105), "SOLO RICERCA", fontsize=11, render_mode=3)
             doc.save(source)
         return source
+
+    def test_outline_replaces_two_words_with_inferred_space(self):
+        source = self.outlined_fixture(phrase=True)
+        data = main.inspect_text(main.InspectRequest(file_path=str(source)))
+        line = data["text_groups"][0][0]
+        self.assertEqual(line["text"], "AB A")
+        first = data["spans"][line["indices"][0]]
+        req = main.EditTextRequest(file_path=str(source), output_path=str(self.root/"line.pdf"),
+            bbox=first["bbox"], origin=first["origin"], size=first["size"], scope="line",
+            source="outline", original_text="AB A", new_text="C C", font="Liberation Sans")
+        with self.assertRaises(HTTPException):
+            main.edit_text(req)
+        req.confirm_font_substitution = True
+        result = main.edit_text(req)
+        with fitz.open(result["output_path"]) as doc:
+            self.assertIn("VICINO", doc[0].get_text())
+            self.assertIn("C C", doc[0].get_text())
+            self.assertNotIn("AB", doc[0].get_text())
 
     def test_outline_replaces_the_painted_shapes_and_searchable_word(self):
         source = self.outlined_fixture()

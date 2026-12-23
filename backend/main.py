@@ -15,7 +15,7 @@ import threading
 import uuid
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import fitz
 from fastapi import FastAPI, HTTPException, Request
@@ -23,12 +23,16 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 if __package__:
+    from . import text_groups
+    from .native_text import selection_context, remove_outlined_words
     from .scan_digits import ScanPreservationError, prepare_digit_corrections, apply_digit_corrections
     from .native_text import (
         NativeEditError, target as native_target, glyphs as native_glyphs, check_redaction, cid_word_edit,
         drawing_content, outlined_words, remove_outlined_word,
     )
 else:
+    import text_groups
+    from native_text import selection_context, remove_outlined_words
     from scan_digits import ScanPreservationError, prepare_digit_corrections, apply_digit_corrections
     from native_text import (
         NativeEditError, target as native_target, glyphs as native_glyphs, check_redaction, cid_word_edit,
@@ -179,6 +183,7 @@ class SearchTextRequest(BaseModel):
 
 
 class EditTextRequest(BaseModel):
+    scope: Literal["fragment", "line", "paragraph"] = "fragment"
     file_path: str
     output_path: Optional[str] = None
     page_num: int = 0
@@ -1314,7 +1319,7 @@ def canonical_span_font_name(page: fitz.Page, span_name: str) -> str:
 
 def native_text_spans(page: fitz.Page) -> List[Dict[str, Any]]:
     spans: List[Dict[str, Any]] = []
-    for block in page.get_text("dict")["blocks"]:
+    for block in page.get_text("dict", flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES)["blocks"]:
         for line in block.get("lines", []):
             for span in line.get("spans", []):
                 if not visible_text_span(span) or not span["text"].strip():
@@ -1330,6 +1335,8 @@ def native_text_spans(page: fitz.Page) -> List[Dict[str, Any]]:
                     "color": span["color"],
                     "ascender": span.get("ascender"),
                     "descender": span.get("descender"),
+                    "horizontal": (line.get("dir") == (1., 0.) and not line.get("wmode")
+                                   and not span.get("bidi") and span.get("alpha", 255) == 255),
                     "source": "native",
                 })
     return spans
@@ -1599,6 +1606,7 @@ def inspect_text(req: InspectRequest):
             "page_width": page.rect.width,
             "page_height": page.rect.height,
             "spans": text_spans,
+            "text_groups": text_groups.groups(page, text_spans),
             "ocr_spans": ocr_count,
         }
     finally:
@@ -1877,6 +1885,103 @@ def edit_outlined_word(page: fitz.Page, req: EditTextRequest, save_path: Path) -
     return {"font_used": font_used, "font_resource": font_resource, "size_used": size_used, "edit_mode": "outline"}
 
 
+def edit_text_group(page, req, save_path):
+    outlines, drawings = outlined_words(page)
+    spans = native_text_spans(page) + [item.span for item in outlines]
+    rows = text_groups.selected_rows(page, spans, req)
+    first = rows[0][0]
+    outlined = first["source"] == "outline"
+    if req.preserve_scan_digits or req.size > first["size"] + .05:
+        raise NativeEditError("Non aumentare la dimensione oltre quella delle righe selezionate.")
+    if len(req.new_text) > 2000:
+        raise NativeEditError("Seleziona un testo di massimo 2000 caratteri.")
+    text = req.new_text.replace("\n", "")
+
+    def resolve():
+        if outlined:
+            if not req.confirm_font_substitution or not (local_font_match(req.font) or bundled_font_match(req.font)):
+                raise NativeEditError("Scegli un font dal catalogo per riscrivere il testo in tracciati.")
+            return resolve_text_font(page, req.font, None, text, allow_original_resource=False,
+                                     allow_font_substitution=False)
+        return resolve_edit_text_font(page, req.font, req.font_resource, text,
+                                      req.confirm_font_substitution, req.confirmed_substitute_font)
+
+    resource, used = None, req.font
+    font = None
+    if text.strip():
+        resource, used = resolve()
+        info = next(f for f in page.get_fonts(full=True) if f[4] == resource)
+        buffer = page.parent.extract_font(info[0])[3]
+        font = fitz.Font(fontbuffer=buffer) if buffer else fitz.Font(
+            fontname=BASE14_FONT_NAMES[normalize_font_name(info[3])])
+    original = req.original_text.split("\n")
+    restyle = abs(req.size-first["size"]) > .01 or (
+        not outlined and normalize_font_name(req.font) != normalize_font_name(first["font"]))
+    lines, size = text_groups.layout(rows, req.new_text, font, req.size,
+                                     unchanged=None if restyle else original)
+    changes = [(row, lines[i] if i < len(lines) else "") for i, row in enumerate(rows)
+               if i >= len(lines) or lines[i] != original[i] or restyle]
+    if not changes:
+        raise NativeEditError("Il testo selezionato non è cambiato.")
+    parts = [s for row, _ in changes for s in row]
+    if outlined:
+        before = native_glyphs(page)
+        by_span = {id(item.span): item for item in outlines}
+        remaining, graphics = remove_outlined_words(page, [by_span[id(s)] for s in parts], drawings)
+    else:
+        hidden = [fitz.Rect(t["bbox"]) for t in page.get_texttrace()
+                  if t["type"] == 3 or t.get("opacity", 1) == 0]
+        for row, _ in changes:
+            x, y = row[0]["origin"]
+            region = fitz.Rect(x, y-first["size"]*.8, row[-1]["bbox"][2], y+first["size"]*.15)
+            if any(region.intersects(box) for box in hidden):
+                raise NativeEditError("Un livello di testo invisibile attraversa la riga.")
+        context = selection_context(page)
+        before = context[1]
+        if len(parts) * sum(before.values()) > 2_000_000:
+            raise NativeEditError("Pagina molto complessa. Modifica una sola riga o un frammento.")
+        targets = [native_target(page, s["bbox"], context=context) for s in parts]
+        for target in targets:
+            page.add_redact_annot(target.rect, fill=None, cross_out=False)
+        page.apply_redactions(images=0, graphics=0, text=0)
+        check_redaction(page, context[1], targets)
+        remaining = native_glyphs(page)
+
+    if resource:
+        resource, resolved_name = resolve()
+        if resolved_name != used:
+            raise NativeEditError("Il carattere è cambiato durante la selezione. Nessuna modifica salvata.")
+    for row, replacement in changes:
+        if replacement and not page.insert_text(row[0]["origin"], replacement, fontsize=size,
+                                                fontname=resource, color=fitz.sRGB_to_pdf(first["color"])):
+            raise NativeEditError("Non è stato possibile inserire la frase.")
+
+    page.parent.save(save_path, garbage=4, deflate=True, preserve_metadata=True)
+    with fitz.open(save_path) as saved:
+        checked = saved[req.page_num]
+        after = native_glyphs(checked)
+        if remaining - after or (outlined and drawing_content(checked.get_drawings(extended=True)) != graphics):
+            raise NativeEditError("La modifica toccherebbe altri elementi della pagina.")
+        inserted = list((after - remaining).elements())
+        removed = before - remaining
+        for row, replacement in changes:
+            x, y = row[0]["origin"]
+            actual = sorted((g for g in inserted if abs(g[0][2]-y) < .05), key=lambda g: g[0][1])
+            original_boxes = [g[7] for g in removed if abs(g[0][2]-y) <= first["size"]*.1]
+            if not original_boxes:
+                raise NativeEditError("Non è possibile verificare l'altezza della riga.")
+            margin = .04 * first["size"]
+            top = max(0, min(b[1] for b in original_boxes)-margin)
+            bottom = min(checked.rect.height, max(b[3] for b in original_boxes)+margin)
+            if ("".join(g[0][0] for g in actual) != replacement or
+                    any(g[5] != 0 or g[6] <= 0 or g[7][0] < x-.2 or g[7][2] > row[-1]["bbox"][2]+.2
+                        or g[7][1] < top or g[7][3] > bottom for g in actual)):
+                raise NativeEditError("Testo o ingombro della riga non verificabile. Nessuna modifica salvata.")
+        if len(inserted) != sum(len(line) for _, line in changes):
+            raise NativeEditError("Il testo salvato non corrisponde alla selezione.")
+    return {"font_used": used, "font_resource": resource, "size_used": size, "edit_mode": req.scope}
+
+
 @app.post("/edit-text")
 def edit_text(req: EditTextRequest):
     source_path, document = validate_document(req.file_path, req.page_num)
@@ -1889,8 +1994,9 @@ def edit_text(req: EditTextRequest):
         if rect.is_empty or rect.is_infinite or not page.rect.intersects(rect):
             raise HTTPException(status_code=400, detail="Coordinate del testo non valide")
 
-        if req.source == "outline":
-            result = edit_outlined_word(page, req, save_path)
+        if req.scope != "fragment" or req.source == "outline":
+            edit = edit_text_group if req.scope != "fragment" else edit_outlined_word
+            result = edit(page, req, save_path)
             document.close()
             os.replace(save_path, output_path)
             return {"status": "ok", "output_path": str(output_path), **result}
